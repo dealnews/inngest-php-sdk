@@ -6,6 +6,7 @@ namespace DealNews\Inngest\Http;
 
 use DealNews\Inngest\Client\Inngest;
 use DealNews\Inngest\Error\ErrorFormatter;
+use DealNews\Inngest\Error\InngestException;
 use DealNews\Inngest\Error\NonRetriableError;
 use DealNews\Inngest\Error\RetryAfterError;
 use DealNews\Inngest\Error\StepError;
@@ -51,7 +52,7 @@ class ServeHandler
         }
 
         if ($method === 'PUT') {
-            return $this->handleSync($headers, $query);
+            return $this->handleSync($headers, $body, $query);
         }
 
         if ($method === 'POST') {
@@ -62,21 +63,18 @@ class ServeHandler
     }
 
     /**
+     * Handle introspection request (app details)
+     *
+     * The SDK spec allows a short answer to unsigned requests. This does not
+     * give one, so that the endpoint tells nothing to anyone but Inngest.
+     *
      * @param array<string, string> $headers
      * @return array{status: int, headers: array<string, string>, body: string}
      */
     protected function handleIntrospection(array $headers): array
     {
-        $signature = $headers[Headers::SIGNATURE] ?? $headers['x-inngest-signature'] ?? null;
-        $authenticated = false;
-
-        if ($signature !== null) {
-            try {
-                $this->verifier->verify('', $signature);
-                $authenticated = true;
-            } catch (\Exception $e) {
-                $authenticated = false;
-            }
+        if (!$this->isSigned($headers, '')) {
+            return $this->unauthorizedResponse();
         }
 
         $config = $this->client->getConfig();
@@ -84,7 +82,7 @@ class ServeHandler
         $event_key = $config->getEventKey();
 
         $response_data = [
-            'authentication_succeeded' => $authenticated,
+            'authentication_succeeded' => true,
             'capabilities' => ['connect' => 'v1', 'in_band_sync' => 'v1'],
             'extra' => (object)[],
             'function_count' => count($this->client->getFunctions()),
@@ -93,26 +91,21 @@ class ServeHandler
             'has_signing_key_fallback' => $config->getSigningKeyFallback() !== null,
             'mode' => $config->isDev() ? 'dev' : 'cloud',
             'schema_version' => '2024-05-24',
+            'api_origin' => $config->getApiBaseUrl(),
+            'app_id' => $this->client->getAppId(),
+            'env' => $config->getEnv(),
+            'event_api_origin' => $config->getEventApiBaseUrl(),
+            'event_key_hash' => $event_key ? hash('sha256', $event_key) : null,
+            'framework' => 'php',
+            'sdk_language' => 'php',
+            'sdk_version' => Headers::SDK_VERSION,
+            'serve_origin' => $config->getServeOrigin(),
+            'serve_path' => $config->getServePath() ?? $this->serve_path,
+            'signing_key_hash' => $signing_key ? hash('sha256', $signing_key) : null,
+            'signing_key_fallback_hash' => $config->getSigningKeyFallback()
+                ? hash('sha256', $config->getSigningKeyFallback())
+                : null,
         ];
-
-        if ($authenticated) {
-            $response_data = array_merge($response_data, [
-                'api_origin' => $config->getApiBaseUrl(),
-                'app_id' => $this->client->getAppId(),
-                'env' => $config->getEnv(),
-                'event_api_origin' => $config->getEventApiBaseUrl(),
-                'event_key_hash' => $event_key ? hash('sha256', $event_key) : null,
-                'framework' => 'php',
-                'sdk_language' => 'php',
-                'sdk_version' => Headers::SDK_VERSION,
-                'serve_origin' => $config->getServeOrigin(),
-                'serve_path' => $config->getServePath() ?? $this->serve_path,
-                'signing_key_hash' => $signing_key ? hash('sha256', $signing_key) : null,
-                'signing_key_fallback_hash' => $config->getSigningKeyFallback()
-                    ? hash('sha256', $config->getSigningKeyFallback())
-                    : null,
-            ]);
-        }
 
         return $this->jsonResponse($response_data, 200, [
             Headers::SDK => $this->client->getSdkIdentifier(),
@@ -122,15 +115,23 @@ class ServeHandler
     /**
      * Handle sync request (function registration)
      *
+     * An in-band sync answers with every function and its settings, so it must
+     * be signed. An out-of-band sync may come from anyone, as the SDK spec says:
+     * the details only go to Inngest, and the answer has none of them.
+     *
      * @param array<string, string> $headers
      * @param array<string, string> $query
      * @return array{status: int, headers: array<string, string>, body: string}
      */
-    protected function handleSync(array $headers, array $query): array
+    protected function handleSync(array $headers, string $body, array $query): array
     {
         $sync_kind = $headers[Headers::SYNC_KIND] ?? $headers['x-inngest-sync-kind'] ?? null;
 
         if ($sync_kind === 'in-band') {
+            if (!$this->isSigned($headers, $body)) {
+                return $this->unauthorizedResponse();
+            }
+
             return $this->handleInBandSync($headers, $query);
         }
 
@@ -283,7 +284,20 @@ class ServeHandler
             $signature = $headers[Headers::SIGNATURE] ?? $headers['x-inngest-signature'] ?? null;
             $server_kind = $headers[Headers::SERVER_KIND] ?? $headers['x-inngest-server-kind'] ?? null;
 
-            $this->verifier->verify($body, $signature, $server_kind);
+            try {
+                $this->verifier->verify($body, $signature, $server_kind);
+            } catch (InngestException $e) {
+                // Still retried, in case a new key is not everywhere yet, but
+                // without a stack trace, because this may not be Inngest
+                return $this->jsonResponse([
+                    'name' => get_class($e),
+                    'message' => $e->getMessage(),
+                ], 500, [
+                    Headers::SDK => $this->client->getSdkIdentifier(),
+                    Headers::REQ_VERSION => Headers::REQ_VERSION_CURRENT,
+                    Headers::NO_RETRY => 'false',
+                ]);
+            }
 
             $fn_id = $query['fnId'] ?? null;
             if ($fn_id === null) {
@@ -643,6 +657,36 @@ class ServeHandler
             'status' => $status,
             'body' => $response_body ?: '',
         ];
+    }
+
+    /**
+     * Whether a request was signed by Inngest
+     *
+     * Always true in dev mode, where requests are not signed.
+     *
+     * @param array<string, string> $headers
+     */
+    protected function isSigned(array $headers, string $body): bool
+    {
+        try {
+            $this->verifier->verify(
+                $body,
+                $headers[Headers::SIGNATURE] ?? $headers['x-inngest-signature'] ?? null,
+                $headers[Headers::SERVER_KIND] ?? $headers['x-inngest-server-kind'] ?? null
+            );
+        } catch (\Throwable $e) {
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * @return array{status: int, headers: array<string, string>, body: string}
+     */
+    protected function unauthorizedResponse(): array
+    {
+        return $this->jsonResponse(['message' => 'Unauthorized'], 401);
     }
 
     /**
